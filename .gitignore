@@ -1,0 +1,20 @@
+# Pipeline artifacts & raw data caches
+artifacts/
+raw_cache/
+*.html
+
+# Keep tiny test fixtures committed, ignore full daily dumps
+data/raw/
+nyc_bus_*.parquet
+
+# Python & Jupyter
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
