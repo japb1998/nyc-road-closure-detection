@@ -25,11 +25,85 @@ nyc-road-closure-detection/
 └── README.md
 ```
 
+## Pipeline Architecture & Module Diagrams
+
+```mermaid
+flowchart LR
+    m01["01 Ingestion & EDA"] --> m02["02 OSM Graph & HMM Snapping"]
+    m02 --> m03["03 Labels & Hourly Features"]
+    m03 --> m04["04 LightGBM, SHAP & Error Map"]
+    m04 -. "Scale to 7-14d / Full Manhattan" .-> m05["05 Multi-Day Chronological Pipeline"]
+```
+
+### Module 01 — Data Ingestion & EDA
+```mermaid
+flowchart LR
+    dot["NYC DOT API (i6b5-j7bu GeoJSON)"] --> clip["Clip Midtown BBOX (EPSG:4326)"]
+    gtfs["gtfsrt.io Parquet (~211 MB/day)"] --> duck["Local /tmp Cache + DuckDB Filter"]
+    clip --> audit["15m Metric Weak-Label Audit"]
+    duck --> audit
+    clip --> ckpt["01_closures.parquet & 01_pings.parquet"]
+    duck --> ckpt
+```
+
+### Module 02 — Road Graph & HMM Track Snapping
+```mermaid
+flowchart LR
+    pings["01_pings.parquet"] --> dedup["Dedup Polls & Build track_id Sequences"]
+    osm["OSMnx Drive Graph (EPSG:4326)"] --> paths["Bearings + All-Pairs Shortest Paths"]
+    paths --> proj["Metric Edges (EPSG:32618)"]
+    dedup --> cand["R-Tree Candidates (<= 40m)"]
+    proj --> cand
+    cand --> emit["Emission Log-Prob (Dist + Bearing)"]
+    paths --> trans["Transition Log-Prob (Route vs GPS Dist)"]
+    emit --> viterbi["Per-Track Viterbi Decoding"]
+    trans --> viterbi
+    viterbi --> out["02_osm_edges.parquet & 02_snapped_pings.parquet"]
+```
+
+### Module 03 — Weak-Label Alignment & Feature Store
+```mermaid
+flowchart LR
+    c01["01_closures.parquet"] --> permit["15m Buffer & >=20% Overlap Match"]
+    e02["02_osm_edges.parquet"] --> obs["Observable Bus Corridors (>=5 trips)"]
+    obs --> permit
+    obs --> spine["Dense Edge x 24h Panel (Zero-Ping Rows)"]
+    p02["02_snapped_pings.parquet"] --> agg["Telemetry + HMM Detour Features"]
+    p02 --> inflow["Upstream Intersection Inflow"]
+    spine --> out["03_training_panel.parquet"]
+    agg --> out
+    inflow --> out
+    permit --> out
+```
+
+### Module 04 — Training, Evaluation & Error Map
+```mermaid
+flowchart LR
+    panel["03_training_panel.parquet"] --> split["Edge-Grouped Split (Zero Street Leakage)"]
+    split --> base["Dummy -> Rule -> Logistic Regression"]
+    split --> lgbm["LightGBM (Balanced + Early Stopping)"]
+    base --> eval["PR-AUC, ROC-AUC, Precision@20"]
+    lgbm --> eval
+    lgbm --> shap["SHAP Feature Attributions"]
+    lgbm --> errmap["Folium Error Map (TP/FP/FN)"]
+```
+
+### Module 05 — Multi-Day Scale-Up
+```mermaid
+flowchart LR
+    days["7-14 Daily gtfsrt.io Parquets"] --> batch["Per-Day DuckDB Filter & OSM Snap"]
+    batch --> rolling["Past-Only Expanding Same-Hour Baselines"]
+    dot["Multi-Day NYC DOT Closures"] --> join["Hourly Weak-Label Alignment"]
+    rolling --> join
+    join --> chrono["Chronological Split (Past -> Future Days)"]
+    chrono --> lgbm["Multi-Day LightGBM Evaluation"]
+```
+
 ## Pipeline Roadmap
 
 1. **01 — Data Ingestion & EDA**: Pull NYC DOT closures and `gtfsrt.io` bus pings, audit weak-label noise, verify alignment on a Folium map, and write typed Parquet checkpoints + manifest.
-2. **02 — Road Graph & Track Snapping**: Fetch OSM street graph, project to meters (`EPSG:32618`), snap GPS pings to road edges with distance and heading gates.
-3. **03 — Weak-Label Alignment & Hourly Feature Store**: Match DOT permits to observable bus-corridor OSM edges and materialize dense `(edge_id, hour)` panels with volume ratios, sample-rate intervals, snap deviation, and upstream inflow detour signals.
+2. **02 — Road Graph & HMM Track Snapping**: Fetch OSM directed street graph, precompute bounded shortest paths, and run Newson-Krumm HMM + Viterbi map-matching per bus track with emission/transition log-probabilities.
+3. **03 — Weak-Label Alignment & Hourly Feature Store**: Match DOT permits to observable bus-corridor OSM edges and materialize dense `(edge_id, hour)` panels with volume ratios, sample-rate intervals, snap deviation, HMM transition/detour scores, and upstream inflow signals.
 4. **04 — Training, Evaluation & Error Map**: Edge-grouped leakage-free splits, Dummy / Rule / Logistic Regression / `LightGBM` benchmarks, PR-AUC & Precision@20 curves, SHAP attributions, and an interactive Folium TP/FP/FN error map.
 5. **05 — Multi-Day Scale-Up**: Scale across 7–14 days (Midtown or Full Manhattan) with strictly past-only same-hour baselines and chronological forward-in-time evaluation.
 
