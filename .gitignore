@@ -1,16 +1,14 @@
-# Pipeline artifacts, generated dashboards & raw data caches
+# Pipeline artifacts, generated outputs & raw data caches
 artifacts/
+fixtures/
 raw_cache/
 *.html
+*.pdf
 
-# Media, presentation renders & local video-generation scripts
+# Local media exports
 *.mp4
 *.mov
 *.wav
-*.pdf
-*video*.py
-*tts*.py
-stitch_video*.swift
 
 # Raw daily telemetry dumps
 data/raw/

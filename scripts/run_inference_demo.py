@@ -14,6 +14,7 @@ import json
 import math
 import statistics
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,12 @@ MANHATTAN_BBOX = {
     "max_lat": 40.820,
     "min_lon": -74.020,
     "max_lon": -73.930,
+}
+MIDTOWN_FRAME_BBOX = {
+    "min_lat": 40.742,
+    "max_lat": 40.773,
+    "min_lon": -74.004,
+    "max_lon": -73.961,
 }
 
 # Family color palette shared across dashboard charts
@@ -193,34 +200,113 @@ def build_simulated_corridors() -> list[CorridorAlert]:
     return corridors
 
 
+def is_missing_number(raw_val: Any) -> bool:
+    if raw_val is None:
+        return True
+    if isinstance(raw_val, float) and math.isnan(raw_val):
+        return True
+    return False
+
+
+def format_metric(raw_val: Any, decimals: int = 4) -> str:
+    if is_missing_number(raw_val):
+        return "N/A"
+    return f"{float(raw_val):.{decimals}f}"
+
+
+def format_percent(raw_val: Any, decimals: int = 1) -> str:
+    if is_missing_number(raw_val):
+        return "N/A"
+    return f"{float(raw_val):.{decimals}%}"
+
+
 def compute_pr_curve_points(
     true_labels: list[int], pred_probs: list[float]
 ) -> tuple[list[tuple[float, float]], float]:
-    """Compute (recall, precision) pairs and Average Precision using pure stdlib."""
+    """Compute (recall, precision) pairs and tie-grouped Average Precision (matches sklearn)."""
     total_positives = sum(true_labels)
     if total_positives == 0:
         return [(0.0, 0.0), (1.0, 0.0)], 0.0
 
-    paired = sorted(zip(pred_probs, true_labels), key=lambda item: item[0], reverse=True)
+    score_groups: dict[float, list[int]] = defaultdict(list)
+    for prob_val, label_val in zip(pred_probs, true_labels):
+        score_groups[float(prob_val)].append(int(label_val))
+
     true_pos_cum = 0
     false_pos_cum = 0
     curve_points: list[tuple[float, float]] = [(0.0, 1.0)]
     avg_precision = 0.0
     prev_recall = 0.0
 
-    for unused_prob, label_val in paired:
-        if label_val == 1:
-            true_pos_cum += 1
-        else:
-            false_pos_cum += 1
+    for score_key in sorted(score_groups.keys(), reverse=True):
+        group_labels = score_groups[score_key]
+        group_pos = sum(group_labels)
+        group_neg = len(group_labels) - group_pos
+        true_pos_cum += group_pos
+        false_pos_cum += group_neg
         recall_val = true_pos_cum / total_positives
         precision_val = true_pos_cum / (true_pos_cum + false_pos_cum)
-        if label_val == 1:
+        if group_pos > 0:
             avg_precision += (recall_val - prev_recall) * precision_val
             prev_recall = recall_val
         curve_points.append((recall_val, precision_val))
 
     return curve_points, round(avg_precision, 4)
+
+
+def compute_roc_auc(true_labels: list[int], pred_probs: list[float]) -> float | None:
+    """Compute exact Mann-Whitney U ROC-AUC with average-rank tie handling (pure stdlib)."""
+    total_pos = sum(true_labels)
+    total_neg = len(true_labels) - total_pos
+    if total_pos == 0 or total_neg == 0:
+        return None
+
+    score_groups: dict[float, list[int]] = defaultdict(list)
+    for prob_val, label_val in zip(pred_probs, true_labels):
+        score_groups[float(prob_val)].append(int(label_val))
+
+    rank_cursor = 1
+    pos_rank_sum = 0.0
+    for score_key in sorted(score_groups.keys()):
+        group_labels = score_groups[score_key]
+        group_size = len(group_labels)
+        avg_rank = rank_cursor + (group_size - 1) / 2.0
+        pos_rank_sum += sum(group_labels) * avg_rank
+        rank_cursor += group_size
+
+    u_stat = pos_rank_sum - (total_pos * (total_pos + 1)) / 2.0
+    return round(u_stat / (total_pos * total_neg), 4)
+
+
+def compute_precision_at_k(
+    true_labels: list[int], pred_probs: list[float], top_k: int = 20
+) -> float:
+    """Compute exact expected Precision@K across tied probability thresholds."""
+    limit_k = min(top_k, len(true_labels))
+    if limit_k <= 0:
+        return 0.0
+
+    score_groups: dict[float, list[int]] = defaultdict(list)
+    for prob_val, label_val in zip(pred_probs, true_labels):
+        score_groups[float(prob_val)].append(int(label_val))
+
+    consumed = 0
+    expected_pos = 0.0
+    for score_key in sorted(score_groups.keys(), reverse=True):
+        group_labels = score_groups[score_key]
+        group_size = len(group_labels)
+        group_pos = sum(group_labels)
+        remaining = limit_k - consumed
+        if group_size <= remaining:
+            expected_pos += float(group_pos)
+            consumed += group_size
+        else:
+            expected_pos += remaining * (group_pos / group_size)
+            consumed = limit_k
+        if consumed >= limit_k:
+            break
+
+    return round(expected_pos / limit_k, 4)
 
 
 def run_stdlib_tree_benchmark(num_rows: int = 1200, num_trees: int = 380) -> dict[str, Any]:
@@ -255,6 +341,7 @@ def run_stdlib_tree_benchmark(num_rows: int = 1200, num_trees: int = 380) -> dic
         "batch_1200_edges_ms": round(cpp_ms_per_row * num_rows, 2),
         "rows_per_sec": cpp_rows_per_sec,
         "python_harness_ms": round(elapsed_ms, 2),
+        "monthly_model_cost_short": "$8-$15/mo",
         "monthly_model_cost_usd": "$8 - $15/mo (1 vCPU Cloud Run / hourly batch cron)",
         "monthly_full_pipeline_cost_usd": "$20 - $45/mo (includes daily 211 MB DuckDB + HMM snapping)",
     }
@@ -278,9 +365,13 @@ def load_real_artifacts(artifact_dir: Path, run_mode: str) -> dict[str, Any] | N
     with open(metrics_path, "r", encoding="utf-8") as metrics_file:
         metrics_payload = json.load(metrics_file)
 
-    feature_cols = [
-        col_name for col_name in metrics_payload.get("feature_columns", []) if col_name in preds_df.columns
-    ]
+    expected_features = list(metrics_payload.get("feature_columns") or booster.feature_name())
+    missing_features = [col_name for col_name in expected_features if col_name not in preds_df.columns]
+    if missing_features:
+        raise ValueError(
+            f"Missing required feature columns in {preds_path.name}: {missing_features}"
+        )
+    feature_cols = expected_features
     bench_sample = preds_df[feature_cols].head(min(2000, len(preds_df)))
 
     # Warmup + timed CPU batch inference benchmark
@@ -299,27 +390,56 @@ def load_real_artifacts(artifact_dir: Path, run_mode: str) -> dict[str, Any] | N
     disk_kb = round(model_path.stat().st_size / 1024.0, 1)
     num_trees = booster.num_trees()
 
-    # Build corridor-level alert records (highest-risk hour per edge)
-    sorted_df = preds_df.sort_values("lgbm_prob", ascending=False)
-    edge_top_df = sorted_df.drop_duplicates(subset=["edge_id"], keep="first").head(60)
+    # Inspect actual booster leaves rather than hardcoding a leaf count
+    tree_info = booster.dump_model().get("tree_info", [])
+    if tree_info:
+        avg_leaves = round(
+            sum(int(tree_obj.get("num_leaves", 0)) for tree_obj in tree_info) / len(tree_info),
+            1,
+        )
+    else:
+        avg_leaves = 0.0
+
+    # Retain ALL TP, FP, and FN edges (priority TP > FN > FP > TN) + sampled TN edges
+    outcome_priority = {"TP": 3, "FN": 2, "FP": 1, "TN": 0}
+    scored_copy = preds_df.copy()
+    scored_copy["_row_outcome"] = [
+        classify_outcome(int(act_val), int(prd_val))
+        for act_val, prd_val in zip(scored_copy["is_closed"], scored_copy["lgbm_pred"])
+    ]
+    scored_copy["_outcome_rank"] = scored_copy["_row_outcome"].map(outcome_priority)
+    edge_summary_df = (
+        scored_copy.sort_values(["_outcome_rank", "lgbm_prob"], ascending=[False, False])
+        .drop_duplicates(subset=["edge_id"], keep="first")
+        .reset_index(drop=True)
+    )
+
+    full_outcome_counts = {
+        tag_name: int((edge_summary_df["_row_outcome"] == tag_name).sum())
+        for tag_name in ("TP", "FP", "FN", "TN")
+    }
+    total_edges_evaluated = int(len(edge_summary_df))
+
+    non_tn_edges = edge_summary_df[edge_summary_df["_row_outcome"] != "TN"]
+    tn_edges = edge_summary_df[edge_summary_df["_row_outcome"] == "TN"]
+    tn_sample = tn_edges.sample(min(250, len(tn_edges)), random_state=42) if len(tn_edges) > 0 else tn_edges
+    selected_edges_df = pd.concat([non_tn_edges, tn_sample], ignore_index=True)
+
     corridors: list[CorridorAlert] = []
-    for row_tuple in edge_top_df.itertuples(index=False):
+    for row_tuple in selected_edges_df.itertuples(index=False):
         actual_val = int(getattr(row_tuple, "is_closed", 0))
         pred_val = int(getattr(row_tuple, "lgbm_pred", 0))
         prob_val = float(getattr(row_tuple, "lgbm_prob", 0.0))
         pings_val = int(getattr(row_tuple, "snapped_ping_count", 0))
-        expected_val = float(
-            getattr(row_tuple, "prior_same_hour_mean", np.nan)
-            if not pd.isna(getattr(row_tuple, "prior_same_hour_mean", np.nan))
-            else getattr(row_tuple, "expected_pings_proxy", 0.0)
-        )
-        vol_ratio = float(getattr(row_tuple, "volume_ratio_vs_expected", 1.0))
-        detour_val = float(
-            getattr(row_tuple, "mean_hmm_route_detour_m", 0.0)
-            if not pd.isna(getattr(row_tuple, "mean_hmm_route_detour_m", np.nan))
-            else 0.0
-        )
-        throughflow_val = float(getattr(row_tuple, "throughflow_ratio", 0.0))
+        prior_val = getattr(row_tuple, "prior_same_hour_mean", np.nan)
+        proxy_val = getattr(row_tuple, "expected_pings_proxy", 0.0)
+        expected_val = float(prior_val) if not pd.isna(prior_val) else (float(proxy_val) if not pd.isna(proxy_val) else 0.0)
+        raw_vol_ratio = getattr(row_tuple, "volume_ratio_vs_expected", 1.0)
+        vol_ratio = float(raw_vol_ratio) if not pd.isna(raw_vol_ratio) else 1.0
+        raw_detour = getattr(row_tuple, "mean_hmm_route_detour_m", 0.0)
+        detour_val = float(raw_detour) if not pd.isna(raw_detour) else 0.0
+        raw_throughflow = getattr(row_tuple, "throughflow_ratio", 0.0)
+        throughflow_val = float(raw_throughflow) if not pd.isna(raw_throughflow) else 0.0
         upstream_val = int(getattr(row_tuple, "upstream_inflow_pings", 0))
         corridors.append(
             CorridorAlert(
@@ -368,8 +488,12 @@ def load_real_artifacts(artifact_dir: Path, run_mode: str) -> dict[str, Any] | N
 
     return {
         "mode_label": f"LIVE ARTIFACT ({run_mode})",
+        "run_mode": run_mode,
+        "dataset_note": f"Evaluated across all {total_edges_evaluated:,} unique test edges (map displays all TP/FP/FN + sampled TN)",
         "split_strategy": metrics_payload.get("split_strategy", "chronological_days"),
         "corridors": corridors,
+        "outcome_counts": full_outcome_counts,
+        "total_edges_evaluated": total_edges_evaluated,
         "benchmarks": metrics_payload.get("benchmarks", []),
         "pr_curves": {
             "LightGBM": (pr_points, live_pr_auc),
@@ -379,12 +503,13 @@ def load_real_artifacts(artifact_dir: Path, run_mode: str) -> dict[str, Any] | N
         "footprint": {
             "source": f"Live LightGBM Booster ({model_path.name})",
             "num_trees": num_trees,
-            "num_leaves_per_tree": 23 if run_mode == "FULL" else 15,
+            "num_leaves_per_tree": avg_leaves,
             "model_disk_kb": disk_kb,
             "ram_mb": round(max(8.0, disk_kb * 0.025 + 8.0), 1),
             "ms_per_row": round(ms_per_row, 4),
             "batch_1200_edges_ms": round(ms_per_row * 1200.0, 2),
             "rows_per_sec": rows_per_sec,
+            "monthly_model_cost_short": "$8-$15/mo",
             "monthly_model_cost_usd": "$8 - $15/mo (1 vCPU Cloud Run / hourly batch cron)",
             "monthly_full_pipeline_cost_usd": "$20 - $45/mo (includes daily 211 MB DuckDB + HMM snapping)",
         },
@@ -437,12 +562,10 @@ def build_demo_payload() -> dict[str, Any]:
     base_rate = sum(true_labels) / max(len(true_labels), 1)
 
     def summarize_model(
-        model_name: str, probs: list[float], pr_auc_val: float, threshold: float, roc_auc_val: float
+        model_name: str, probs: list[float], pr_auc_val: float, threshold: float
     ) -> dict[str, Any]:
-        ranked_labels = [
-            label_val for unused_prob, label_val in sorted(zip(probs, true_labels), reverse=True)
-        ]
-        p_at_20 = sum(ranked_labels[:20]) / min(20, len(ranked_labels))
+        p_at_20 = compute_precision_at_k(true_labels, probs, top_k=20)
+        roc_auc_val = compute_roc_auc(true_labels, probs)
         tp_cnt = sum(1 for prob_v, lab_v in zip(probs, true_labels) if prob_v >= threshold and lab_v == 1)
         fp_cnt = sum(1 for prob_v, lab_v in zip(probs, true_labels) if prob_v >= threshold and lab_v == 0)
         fn_cnt = sum(1 for prob_v, lab_v in zip(probs, true_labels) if prob_v < threshold and lab_v == 1)
@@ -452,18 +575,25 @@ def build_demo_payload() -> dict[str, Any]:
         return {
             "model": model_name,
             "pr_auc": round(pr_auc_val, 4),
-            "roc_auc": round(roc_auc_val, 4),
-            "precision_at_20": round(p_at_20, 4),
+            "roc_auc": roc_auc_val,
+            "precision_at_20": p_at_20,
             "f1": round(f1_val, 4),
             "threshold": threshold,
         }
 
+    dummy_probs = [0.0 for unused_item in corridors]
+    dummy_curve, dummy_ap = compute_pr_curve_points(true_labels, dummy_probs)
+    del dummy_curve
     benchmarks = [
-        {"model": "Dummy (Always Open)", "pr_auc": round(base_rate, 4), "roc_auc": 0.5000, "precision_at_20": round(base_rate, 4), "f1": 0.0000, "threshold": 0.500},
-        summarize_model("Volume-Drop Rule", rule_probs, rule_ap, threshold=0.70, roc_auc_val=0.7910),
-        summarize_model("Logistic Regression", logreg_probs, logreg_ap, threshold=0.55, roc_auc_val=0.8740),
-        summarize_model("LightGBM", lgbm_probs, lgbm_ap, threshold=0.55, roc_auc_val=0.9280),
+        summarize_model("Dummy (Always Open)", dummy_probs, dummy_ap, threshold=0.50),
+        summarize_model("Volume-Drop Rule", rule_probs, rule_ap, threshold=0.70),
+        summarize_model("Logistic Regression", logreg_probs, logreg_ap, threshold=0.55),
+        summarize_model("LightGBM", lgbm_probs, lgbm_ap, threshold=0.55),
     ]
+
+    demo_outcome_counts = {"TP": 0, "FP": 0, "FN": 0, "TN": 0}
+    for corridor_item in corridors:
+        demo_outcome_counts[corridor_item.outcome] += 1
 
     feature_importance = [
         {"feature": "volume_ratio_vs_expected", "score": 21.4, "family": "Volume & Baselines", "direction": "lower -> closed"},
@@ -480,8 +610,15 @@ def build_demo_payload() -> dict[str, Any]:
 
     return {
         "mode_label": "STANDALONE DEMO SIMULATION (Pure Python Stdlib)",
+        "run_mode": "DEMO",
+        "dataset_note": (
+            f"Enriched {len(corridors)}-corridor visual sample "
+            f"({base_rate:.1%} positive rate vs ~0.6% real Manhattan hourly rate)"
+        ),
         "split_strategy": "chronological_days (simulated Manhattan holdout)",
         "corridors": corridors,
+        "outcome_counts": demo_outcome_counts,
+        "total_edges_evaluated": len(corridors),
         "benchmarks": benchmarks,
         "pr_curves": {
             "LightGBM": (lgbm_curve, lgbm_ap),
@@ -494,56 +631,102 @@ def build_demo_payload() -> dict[str, Any]:
     }
 
 
+def choose_map_bbox(corridors: list[CorridorAlert], run_mode: str) -> tuple[dict[str, float], bool]:
+    """Auto-frame to Midtown bounds for SAMPLE runs; full Manhattan otherwise."""
+    if run_mode == "SAMPLE" and corridors:
+        within_midtown = all(
+            MIDTOWN_FRAME_BBOX["min_lat"] <= item.centroid_lat <= MIDTOWN_FRAME_BBOX["max_lat"]
+            and MIDTOWN_FRAME_BBOX["min_lon"] <= item.centroid_lon <= MIDTOWN_FRAME_BBOX["max_lon"]
+            for item in corridors
+        )
+        if within_midtown:
+            return MIDTOWN_FRAME_BBOX, True
+    return MANHATTAN_BBOX, False
+
+
 def project_to_svg(
     lat_val: float,
     lon_val: float,
     width: float,
     height: float,
+    bbox_dict: dict[str, float] | None = None,
     pad: float = 28.0,
 ) -> tuple[float, float]:
-    lon_span = MANHATTAN_BBOX["max_lon"] - MANHATTAN_BBOX["min_lon"]
-    lat_span = MANHATTAN_BBOX["max_lat"] - MANHATTAN_BBOX["min_lat"]
-    norm_lon = (lon_val - MANHATTAN_BBOX["min_lon"]) / lon_span
-    norm_lat = (lat_val - MANHATTAN_BBOX["min_lat"]) / lat_span
+    active_bbox = bbox_dict or MANHATTAN_BBOX
+    lon_span = active_bbox["max_lon"] - active_bbox["min_lon"]
+    lat_span = active_bbox["max_lat"] - active_bbox["min_lat"]
+    norm_lon = max(0.0, min(1.0, (lon_val - active_bbox["min_lon"]) / lon_span))
+    norm_lat = max(0.0, min(1.0, (lat_val - active_bbox["min_lat"]) / lat_span))
     pos_x = pad + norm_lon * (width - 2.0 * pad)
     pos_y = height - pad - norm_lat * (height - 2.0 * pad)
     return round(pos_x, 1), round(pos_y, 1)
 
 
-def render_manhattan_map_svg(corridors: list[CorridorAlert]) -> str:
+def render_manhattan_map_svg(corridors: list[CorridorAlert], run_mode: str = "DEMO") -> str:
     svg_w = 540.0
     svg_h = 560.0
+    active_bbox, is_midtown_zoom = choose_map_bbox(corridors, run_mode)
 
-    # Stylized Manhattan island shoreline polygon (lat, lon)
-    island_coords = [
-        (40.701, -74.016),
-        (40.715, -74.014),
-        (40.742, -74.009),
-        (40.768, -73.997),
-        (40.798, -73.976),
-        (40.819, -73.959),
-        (40.818, -73.936),
-        (40.798, -73.934),
-        (40.774, -73.944),
-        (40.748, -73.967),
-        (40.728, -73.972),
-        (40.711, -73.979),
-        (40.702, -74.006),
-    ]
-    island_points = " ".join(
-        f"{px},{py}" for px, py in (project_to_svg(lat_v, lon_v, svg_w, svg_h) for lat_v, lon_v in island_coords)
-    )
-
-    # Central Park green rectangle
-    park_coords = [
-        (40.7644, -73.9730),
-        (40.7681, -73.9819),
-        (40.8006, -73.9582),
-        (40.7968, -73.9493),
-    ]
-    park_points = " ".join(
-        f"{px},{py}" for px, py in (project_to_svg(lat_v, lon_v, svg_w, svg_h) for lat_v, lon_v in park_coords)
-    )
+    backdrop_svg: list[str] = []
+    if is_midtown_zoom:
+        for grid_step in range(1, 6):
+            gx_pos = round(28.0 + grid_step * (svg_w - 56.0) / 6.0, 1)
+            gy_pos = round(28.0 + grid_step * (svg_h - 90.0) / 6.0, 1)
+            backdrop_svg.append(
+                f'<line x1="{gx_pos}" y1="28" x2="{gx_pos}" y2="492" stroke="#1e293b" stroke-width="1" />'
+                f'<line x1="28" y1="{gy_pos}" x2="{svg_w - 28}" y2="{gy_pos}" stroke="#1e293b" stroke-width="1" />'
+            )
+        backdrop_svg.append(
+            '<text x="20" y="28" fill="#94a3b8" font-size="11" font-weight="600">MIDTOWN MANHATTAN (AUTO-FRAMED SAMPLE)</text>'
+        )
+    else:
+        island_coords = [
+            (40.701, -74.016),
+            (40.715, -74.014),
+            (40.742, -74.009),
+            (40.768, -73.997),
+            (40.798, -73.976),
+            (40.819, -73.959),
+            (40.818, -73.936),
+            (40.798, -73.934),
+            (40.774, -73.944),
+            (40.748, -73.967),
+            (40.728, -73.972),
+            (40.711, -73.979),
+            (40.702, -74.006),
+        ]
+        island_points = " ".join(
+            f"{px},{py}"
+            for px, py in (project_to_svg(lat_v, lon_v, svg_w, svg_h, active_bbox) for lat_v, lon_v in island_coords)
+        )
+        park_coords = [
+            (40.7644, -73.9730),
+            (40.7681, -73.9819),
+            (40.8006, -73.9582),
+            (40.7968, -73.9493),
+        ]
+        park_points = " ".join(
+            f"{px},{py}"
+            for px, py in (project_to_svg(lat_v, lon_v, svg_w, svg_h, active_bbox) for lat_v, lon_v in park_coords)
+        )
+        backdrop_svg.append(
+            '<text x="20" y="30" fill="#94a3b8" font-size="11" font-weight="600">HUDSON RIVER</text>'
+            '<text x="435" y="455" fill="#94a3b8" font-size="11" font-weight="600">EAST RIVER</text>'
+            f'<polygon points="{island_points}" fill="#172033" stroke="#334155" stroke-width="2" />'
+            f'<polygon points="{park_points}" fill="#14532d" fill-opacity="0.55" stroke="#22c55e" stroke-opacity="0.35" stroke-width="1" />'
+        )
+        anchor_labels = [
+            (40.708, -74.017, "Lower Manhattan"),
+            (40.754, -74.018, "Midtown"),
+            (40.785, -73.998, "Upper West"),
+            (40.808, -73.940, "Harlem"),
+        ]
+        for lat_v, lon_v, name_str in anchor_labels:
+            ax_val, ay_val = project_to_svg(lat_v, lon_v, svg_w, svg_h, active_bbox)
+            backdrop_svg.append(
+                f'<text x="{ax_val}" y="{ay_val}" fill="#64748b" font-size="10.5" '
+                f'font-weight="600" letter-spacing="0.06em">{name_str.upper()}</text>'
+            )
 
     outcome_palette = {
         "TP": "#22c55e",
@@ -558,7 +741,7 @@ def render_manhattan_map_svg(corridors: list[CorridorAlert]) -> str:
 
     marker_elements: list[str] = []
     for item in ordered_corridors:
-        cx_val, cy_val = project_to_svg(item.centroid_lat, item.centroid_lon, svg_w, svg_h)
+        cx_val, cy_val = project_to_svg(item.centroid_lat, item.centroid_lon, svg_w, svg_h, active_bbox)
         fill_hex = outcome_palette[item.outcome]
         radius = 4.2 if item.outcome == "TN" else round(6.0 + item.lgbm_prob * 4.5, 1)
         opacity = "0.55" if item.outcome == "TN" else "0.94"
@@ -578,43 +761,37 @@ def render_manhattan_map_svg(corridors: list[CorridorAlert]) -> str:
             f"<title>{tooltip_text}</title></circle>"
         )
 
-    # Callout labels for top 4 highest-risk corridors
+    # Non-overlapping callout pills with leader lines for top 4 highest-risk corridors
     label_elements: list[str] = []
     top_callouts = sorted(corridors, key=lambda item: item.lgbm_prob, reverse=True)[:4]
-    for rank_idx, alert in enumerate(top_callouts, start=1):
-        cx_val, cy_val = project_to_svg(alert.centroid_lat, alert.centroid_lon, svg_w, svg_h)
-        offset_x = 12.0 if rank_idx % 2 == 1 else -132.0
-        offset_y = -6.0 + (rank_idx - 1) * 3.0
-        label_text = html.escape(f"#{rank_idx} {alert.street_name} ({alert.lgbm_prob:.0%})")
-        label_elements.append(
-            f'<text x="{cx_val + offset_x:.1f}" y="{cy_val + offset_y:.1f}" '
-            f'fill="#f8fafc" font-size="11" font-weight="600" '
-            f'font-family="system-ui, -apple-system, sans-serif">{label_text}</text>'
-        )
-
-    # Neighborhood reference anchors
-    anchor_labels = [
-        (40.708, -74.017, "Lower Manhattan"),
-        (40.754, -74.018, "Midtown"),
-        (40.785, -73.998, "Upper West"),
-        (40.808, -73.940, "Harlem"),
+    callout_slots = [
+        (16.0, 226.0, "left"),
+        (360.0, 226.0, "right"),
+        (16.0, 356.0, "left"),
+        (360.0, 356.0, "right"),
     ]
-    anchor_svg = []
-    for lat_v, lon_v, name_str in anchor_labels:
-        ax_val, ay_val = project_to_svg(lat_v, lon_v, svg_w, svg_h)
-        anchor_svg.append(
-            f'<text x="{ax_val}" y="{ay_val}" fill="#64748b" font-size="10.5" '
-            f'font-weight="600" letter-spacing="0.06em">{name_str.upper()}</text>'
+    pill_width = 164.0
+    pill_height = 24.0
+    for rank_idx, alert in enumerate(top_callouts, start=1):
+        cx_val, cy_val = project_to_svg(alert.centroid_lat, alert.centroid_lon, svg_w, svg_h, active_bbox)
+        box_x, box_y, side_tag = callout_slots[rank_idx - 1]
+        anchor_x = box_x + pill_width if side_tag == "left" else box_x
+        anchor_y = box_y + pill_height / 2.0
+        short_street = alert.street_name[:14] + ("…" if len(alert.street_name) > 14 else "")
+        label_text = html.escape(f"#{rank_idx} {short_street} ({alert.lgbm_prob:.0%})")
+        label_elements.append(
+            f'<line x1="{cx_val}" y1="{cy_val}" x2="{anchor_x:.1f}" y2="{anchor_y:.1f}" '
+            f'stroke="#94a3b8" stroke-width="1.1" stroke-dasharray="3,2" />'
+            f'<rect x="{box_x:.1f}" y="{box_y:.1f}" width="{pill_width:.0f}" height="{pill_height:.0f}" '
+            f'rx="6" fill="#0f172a" fill-opacity="0.94" stroke="#334155" stroke-width="1" />'
+            f'<text x="{box_x + 8.0:.1f}" y="{box_y + 15.5:.1f}" fill="#f8fafc" font-size="10.8" '
+            f'font-weight="600" font-family="system-ui, -apple-system, sans-serif">{label_text}</text>'
         )
 
     return f"""
 <svg viewBox="0 0 {int(svg_w)} {int(svg_h)}" width="100%" height="auto" role="img" aria-label="Manhattan Closure Risk Map">
   <rect x="0" y="0" width="{int(svg_w)}" height="{int(svg_h)}" rx="12" fill="#0b1220" />
-  <text x="20" y="30" fill="#94a3b8" font-size="11" font-weight="600">HUDSON RIVER</text>
-  <text x="435" y="455" fill="#94a3b8" font-size="11" font-weight="600">EAST RIVER</text>
-  <polygon points="{island_points}" fill="#172033" stroke="#334155" stroke-width="2" />
-  <polygon points="{park_points}" fill="#14532d" fill-opacity="0.55" stroke="#22c55e" stroke-opacity="0.35" stroke-width="1" />
-  {"".join(anchor_svg)}
+  {"".join(backdrop_svg)}
   {"".join(marker_elements)}
   {"".join(label_elements)}
   <g transform="translate(18, 505)">
@@ -633,7 +810,7 @@ def render_pr_curve_svg(
     base_rate: float,
 ) -> str:
     svg_w = 520.0
-    svg_h = 270.0
+    svg_h = 280.0
     left_pad = 52.0
     right_pad = 22.0
     top_pad = 24.0
@@ -667,6 +844,11 @@ def render_pr_curve_svg(
         "Volume-Drop Rule": "#f59e0b",
     }
 
+    legend_box_x = 64.0
+    legend_box_y = 170.0
+    legend_row_h = 17.0
+    legend_box_h = len(pr_curves) * legend_row_h + 10.0
+
     polylines: list[str] = []
     legend_rows: list[str] = []
     for idx_pos, (model_label, (points_list, ap_val)) in enumerate(pr_curves.items()):
@@ -678,10 +860,10 @@ def render_pr_curve_svg(
         polylines.append(
             f'<polyline fill="none" stroke="{color_hex}" stroke-width="{stroke_w}" points="{svg_pts}" />'
         )
-        ly_val = top_pad + 14 + idx_pos * 18
+        ly_val = legend_box_y + 13.0 + idx_pos * legend_row_h
         legend_rows.append(
-            f'<line x1="305" y1="{ly_val}" x2="323" y2="{ly_val}" stroke="{color_hex}" stroke-width="{stroke_w}" />'
-            f'<text x="330" y="{ly_val + 4}" fill="#e2e8f0" font-size="11">{html.escape(model_label)} (AP={ap_val:.3f})</text>'
+            f'<line x1="{legend_box_x + 9:.0f}" y1="{ly_val:.1f}" x2="{legend_box_x + 27:.0f}" y2="{ly_val:.1f}" stroke="{color_hex}" stroke-width="{stroke_w}" />'
+            f'<text x="{legend_box_x + 34:.0f}" y="{ly_val + 3.5:.1f}" fill="#e2e8f0" font-size="10.8">{html.escape(model_label)} (AP={ap_val:.3f})</text>'
         )
 
     base_y = map_point(0.0, base_rate)[1]
@@ -692,7 +874,7 @@ def render_pr_curve_svg(
   <line x1="{left_pad}" y1="{base_y}" x2="{svg_w - right_pad}" y2="{base_y}" stroke="#64748b" stroke-dasharray="5,5" stroke-width="1.5" />
   <text x="{svg_w - right_pad - 4}" y="{base_y - 6}" text-anchor="end" fill="#94a3b8" font-size="10">Base rate ({base_rate:.2f})</text>
   {"".join(polylines)}
-  <rect x="296" y="{top_pad + 2}" width="196" height="{len(legend_rows) * 19 + 12}" rx="6" fill="#0f172a" fill-opacity="0.9" stroke="#1e293b" />
+  <rect x="{legend_box_x:.0f}" y="{legend_box_y:.0f}" width="206" height="{legend_box_h:.0f}" rx="6" fill="#0f172a" fill-opacity="0.93" stroke="#1e293b" />
   {"".join(legend_rows)}
   <text x="{left_pad + plot_w / 2:.1f}" y="{svg_h - 8}" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-weight="600">Recall (Fraction of Closures Caught)</text>
   <text x="16" y="{top_pad + plot_h / 2:.1f}" text-anchor="middle" fill="#cbd5e1" font-size="11.5" font-weight="600" transform="rotate(-90 16 {top_pad + plot_h / 2:.1f})">Precision</text>
@@ -701,12 +883,12 @@ def render_pr_curve_svg(
 
 
 def render_shap_bars_svg(feature_importance: list[dict[str, Any]]) -> str:
-    svg_w = 520.0
+    svg_w = 570.0
     row_h = 26.0
     top_pad = 30.0
     svg_h = top_pad + len(feature_importance) * row_h + 18.0
-    label_x = 188.0
-    max_bar_w = 220.0
+    label_x = 204.0
+    max_bar_w = 200.0
     max_score = max((item["score"] for item in feature_importance), default=1.0)
 
     bars_svg: list[str] = []
@@ -714,13 +896,15 @@ def render_shap_bars_svg(feature_importance: list[dict[str, Any]]) -> str:
         y_top = top_pad + row_idx * row_h
         bar_w = round((item["score"] / max_score) * max_bar_w, 1)
         color_hex = FAMILY_COLORS.get(item["family"], "#38bdf8")
+        raw_feat = str(item["feature"])
+        display_feat = raw_feat if len(raw_feat) <= 28 else raw_feat[:27] + "…"
         bars_svg.append(
             f'<text x="{label_x - 8}" y="{y_top + 14}" text-anchor="end" fill="#e2e8f0" '
-            f'font-size="10.8" font-family="ui-monospace, SFMono-Regular, monospace">{html.escape(item["feature"])}</text>'
+            f'font-size="10.6" font-family="ui-monospace, SFMono-Regular, monospace">{html.escape(display_feat)}</text>'
             f'<rect x="{label_x}" y="{y_top + 3}" width="{max_bar_w}" height="15" rx="4" fill="#172033" />'
             f'<rect x="{label_x}" y="{y_top + 3}" width="{bar_w}" height="15" rx="4" fill="{color_hex}" />'
             f'<text x="{label_x + bar_w + 6}" y="{y_top + 14}" fill="#cbd5e1" font-size="10.5">{item["score"]:.1f}%</text>'
-            f'<text x="{svg_w - 10}" y="{y_top + 14}" text-anchor="end" fill="#94a3b8" font-size="9.5">{html.escape(item["direction"])}</text>'
+            f'<text x="558" y="{y_top + 14}" text-anchor="end" fill="#94a3b8" font-size="9.5">{html.escape(item["direction"])}</text>'
         )
 
     legend_items = []
@@ -730,7 +914,7 @@ def render_shap_bars_svg(feature_importance: list[dict[str, Any]]) -> str:
             f'<rect x="{legend_x}" y="9" width="9" height="9" rx="2" fill="{color_hex}" />'
             f'<text x="{legend_x + 13}" y="17" fill="#cbd5e1" font-size="10">{html.escape(family_name)}</text>'
         )
-        legend_x += 126.0
+        legend_x += 138.0
 
     return f"""
 <svg viewBox="0 0 {int(svg_w)} {int(svg_h)}" width="100%" height="auto" role="img" aria-label="SHAP Feature Importance">
@@ -746,13 +930,16 @@ def build_dashboard_html(payload: dict[str, Any], top_n: int) -> str:
     top_alerts = sorted(corridors, key=lambda item: item.lgbm_prob, reverse=True)[:top_n]
     footprint = payload["footprint"]
 
-    outcome_counts = {"TP": 0, "FP": 0, "FN": 0, "TN": 0}
-    for item in corridors:
-        outcome_counts[item.outcome] += 1
+    outcome_counts = payload.get("outcome_counts")
+    if not outcome_counts:
+        outcome_counts = {"TP": 0, "FP": 0, "FN": 0, "TN": 0}
+        for item in corridors:
+            outcome_counts[item.outcome] += 1
+    total_edges_evaluated = int(payload.get("total_edges_evaluated", len(corridors)))
 
     lgbm_bench = next(
         (row for row in payload["benchmarks"] if row.get("model") == "LightGBM"),
-        {"pr_auc": 0.0, "roc_auc": 0.0, "precision_at_20": 0.0, "f1": 0.0},
+        {"pr_auc": None, "roc_auc": None, "precision_at_20": None, "f1": None},
     )
 
     alert_rows_html: list[str] = []
@@ -779,16 +966,18 @@ def build_dashboard_html(payload: dict[str, Any], top_n: int) -> str:
         bench_rows_html.append(
             f"<tr{row_cls}>"
             f"<td>{html.escape(str(bench_row.get('model')))}</td>"
-            f"<td>{bench_row.get('pr_auc', 0.0):.4f}</td>"
-            f"<td>{bench_row.get('roc_auc', 0.0):.4f}</td>"
-            f"<td>{bench_row.get('precision_at_20', 0.0):.4f}</td>"
-            f"<td>{bench_row.get('f1', 0.0):.4f}</td>"
+            f"<td>{format_metric(bench_row.get('pr_auc'))}</td>"
+            f"<td>{format_metric(bench_row.get('roc_auc'))}</td>"
+            f"<td>{format_metric(bench_row.get('precision_at_20'))}</td>"
+            f"<td>{format_metric(bench_row.get('f1'))}</td>"
             "</tr>"
         )
 
-    map_svg = render_manhattan_map_svg(corridors)
+    map_svg = render_manhattan_map_svg(corridors, run_mode=str(payload.get("run_mode", "DEMO")))
     pr_svg = render_pr_curve_svg(payload["pr_curves"], payload["base_rate"])
     shap_svg = render_shap_bars_svg(payload["feature_importance"])
+    dataset_note = payload.get("dataset_note", "")
+    cost_short = html.escape(str(footprint.get("monthly_model_cost_short", "$8-$15/mo")))
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -868,7 +1057,8 @@ def build_dashboard_html(payload: dict[str, Any], top_n: int) -> str:
     <header>
       <div>
         <h1>NYC Road Closure Detection — Graphical Inference Dashboard</h1>
-        <div class="sub">Split: {html.escape(str(payload["split_strategy"]))} &middot; Corridors evaluated: {len(corridors)} (TP={outcome_counts["TP"]}, FP={outcome_counts["FP"]}, FN={outcome_counts["FN"]}, TN={outcome_counts["TN"]})</div>
+        <div class="sub">Split: {html.escape(str(payload["split_strategy"]))} &middot; Corridors evaluated: {total_edges_evaluated:,} (TP={outcome_counts["TP"]}, FP={outcome_counts["FP"]}, FN={outcome_counts["FN"]}, TN={outcome_counts["TN"]})</div>
+        <div class="sub">{html.escape(str(dataset_note))}</div>
       </div>
       <span class="pill">{html.escape(str(payload["mode_label"]))}</span>
     </header>
@@ -876,8 +1066,8 @@ def build_dashboard_html(payload: dict[str, Any], top_n: int) -> str:
     <section class="kpi-grid">
       <div class="card">
         <div class="kpi-label">LightGBM PR-AUC</div>
-        <div class="kpi-value">{lgbm_bench.get("pr_auc", 0.0):.3f}</div>
-        <div class="kpi-sub">Base rate {payload["base_rate"]:.2f} &middot; Precision@20 = {lgbm_bench.get("precision_at_20", 0.0):.1%}</div>
+        <div class="kpi-value">{format_metric(lgbm_bench.get("pr_auc"), decimals=3)}</div>
+        <div class="kpi-sub">Base rate {payload["base_rate"]:.2f} &middot; Precision@20 = {format_percent(lgbm_bench.get("precision_at_20"))}</div>
       </div>
       <div class="card">
         <div class="kpi-label">Model Footprint</div>
@@ -891,8 +1081,8 @@ def build_dashboard_html(payload: dict[str, Any], top_n: int) -> str:
       </div>
       <div class="card">
         <div class="kpi-label">Est. Cloud Cost</div>
-        <div class="kpi-value">$8–$15/mo</div>
-        <div class="kpi-sub">Model serving CPU (no GPU) &middot; $20–$45/mo full pipeline</div>
+        <div class="kpi-value">{cost_short}</div>
+        <div class="kpi-sub">Model serving CPU (no GPU) &middot; {html.escape(str(footprint["monthly_full_pipeline_cost_usd"]))}</div>
       </div>
     </section>
 
@@ -999,9 +1189,10 @@ def print_console_report(payload: dict[str, Any], top_n: int, html_path: Path) -
     print("MODEL BENCHMARK SUMMARY")
     for bench_row in payload["benchmarks"]:
         print(
-            f"  {bench_row['model']:<22} | PR-AUC={bench_row['pr_auc']:.4f} | "
-            f"ROC-AUC={bench_row['roc_auc']:.4f} | P@20={bench_row['precision_at_20']:.4f} | "
-            f"F1={bench_row['f1']:.4f}"
+            f"  {bench_row['model']:<22} | PR-AUC={format_metric(bench_row.get('pr_auc'))} | "
+            f"ROC-AUC={format_metric(bench_row.get('roc_auc'))} | "
+            f"P@20={format_metric(bench_row.get('precision_at_20'))} | "
+            f"F1={format_metric(bench_row.get('f1'))}"
         )
 
     print("-" * 88)
