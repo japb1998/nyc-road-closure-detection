@@ -1,9 +1,18 @@
-# Pipeline artifacts & raw data caches
+# Pipeline artifacts, generated dashboards & raw data caches
 artifacts/
 raw_cache/
 *.html
 
-# Keep tiny test fixtures committed, ignore full daily dumps
+# Media, presentation renders & local video-generation scripts
+*.mp4
+*.mov
+*.wav
+*.pdf
+*video*.py
+*tts*.py
+stitch_video*.swift
+
+# Raw daily telemetry dumps
 data/raw/
 nyc_bus_*.parquet
 

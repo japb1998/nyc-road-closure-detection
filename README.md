@@ -14,16 +14,19 @@ Geospatial machine learning pipeline to detect active road closures in New York 
 nyc-road-closure-detection/
 ├── notebooks/
 │   ├── 01_data_ingestion_and_eda.ipynb              # NYC DOT closures + MTA bus tracks ingestion, audit & map
-│   ├── 02_road_graph_and_track_snapping.ipynb       # OSM street graph, EPSG:32618 projection & track snapping
+│   ├── 02_road_graph_and_track_snapping.ipynb       # OSM street graph, EPSG:32618 projection & HMM Viterbi snapping
 │   ├── 03_labels_and_feature_engineering.ipynb      # Observable corridors, weak-label alignment & hourly features
-│   ├── 04_training_evaluation_and_error_map.ipynb   # Edge-grouped splits, baselines -> LightGBM, SHAP & error map
+│   ├── 04_training_evaluation_and_error_map.ipynb   # Leakage-free splits, baselines -> LightGBM, SHAP & error map
 │   └── 05_scale_multi_day_pipeline.ipynb            # Multi-day (7–14d) rolling baselines & chronological evaluation
+├── scripts/
+│   └── run_inference_demo.py                        # Standalone inference benchmark & graphical HTML dashboard (--demo)
 ├── tests/
 │   └── validate_notebooks.py                        # Notebook JSON & Python syntax validation
-├── fixtures/                                        # Compact (<1 MB) sample Parquets for quick offline testing
-├── artifacts/                                       # Git-ignored stage checkpoints (SAMPLE / FULL)
+├── .gitignore
 └── README.md
 ```
+
+*Runtime Parquet checkpoints, trained models, and generated HTML dashboards are written to git-ignored `artifacts/` (`SAMPLE` or `FULL`).*
 
 ## Pipeline Architecture & Module Diagrams
 
@@ -79,7 +82,7 @@ flowchart LR
 ### Module 04 — Training, Evaluation & Error Map
 ```mermaid
 flowchart LR
-    panel["03_training_panel.parquet"] --> split["Edge-Grouped Split (Zero Street Leakage)"]
+    panel["03_training_panel.parquet"] --> split["Chronological (FULL) / Edge-Grouped (SAMPLE) Split"]
     split --> base["Dummy -> Rule -> Logistic Regression"]
     split --> lgbm["LightGBM (Balanced + Early Stopping)"]
     base --> eval["PR-AUC, ROC-AUC, Precision@20"]
@@ -104,17 +107,34 @@ flowchart LR
 1. **01 — Data Ingestion & EDA**: Pull NYC DOT closures and `gtfsrt.io` bus pings, audit weak-label noise, verify alignment on a Folium map, and write typed Parquet checkpoints + manifest.
 2. **02 — Road Graph & HMM Track Snapping**: Fetch OSM directed street graph, precompute bounded shortest paths, and run Newson-Krumm HMM + Viterbi map-matching per bus track with emission/transition log-probabilities.
 3. **03 — Weak-Label Alignment & Hourly Feature Store**: Match DOT permits to observable bus-corridor OSM edges and materialize dense `(edge_id, hour)` panels with volume ratios, sample-rate intervals, snap deviation, HMM transition/detour scores, and upstream inflow signals.
-4. **04 — Training, Evaluation & Error Map**: Edge-grouped leakage-free splits, Dummy / Rule / Logistic Regression / `LightGBM` benchmarks, PR-AUC & Precision@20 curves, SHAP attributions, and an interactive Folium TP/FP/FN error map.
+4. **04 — Training, Evaluation & Error Map**: Leakage-free splits (`chronological` in `FULL`, `edge-grouped` in `SAMPLE`), Dummy / Rule / Logistic Regression / `LightGBM` benchmarks, PR-AUC & Precision@20 curves, SHAP attributions, and an interactive Folium TP/FP/FN error map.
 5. **05 — Multi-Day Scale-Up**: Scale across 7–14 days (Midtown or Full Manhattan) with strictly past-only same-hour baselines and chronological forward-in-time evaluation.
 
-## Running on Google Colab Web
+## Quickstart: Standalone Inference Demo
 
-1. Open [Google Colab](https://colab.research.google.com/) → **GitHub** tab → check **Include private repos** → select this repository and open `notebooks/01_data_ingestion_and_eda.ipynb`.
-2. Set `USE_GOOGLE_DRIVE = True` in the configuration cell to persist stage Parquet checkpoints (`artifacts/`) across Colab VM resets.
-3. Use **File → Save a copy in GitHub** to commit notebook updates back to this repository.
+Run the standalone inference & graphical dashboard script locally with **zero external dependencies** (pure Python stdlib fallback):
+
+```bash
+python3 scripts/run_inference_demo.py --demo
+```
+
+This prints the Top-10 highest-risk Manhattan closure alerts, model progression benchmarks (PR-AUC, ROC-AUC, Precision@20, F1), and CPU footprint/latency/cost sizing, and generates an interactive SVG dashboard at `artifacts/demo_results_dashboard.html`.
+
+When trained Stage 04 artifacts (`04_lgbm_model.txt`, `04_test_predictions.parquet`, `04_metrics.json`) are present under `artifacts/FULL/` or `artifacts/SAMPLE/`, run without `--demo` to benchmark live model outputs automatically:
+
+```bash
+python3 scripts/run_inference_demo.py --mode AUTO
+```
+
+## Running on Google Colab
+
+1. Open [Google Colab](https://colab.research.google.com/) → **GitHub** tab → enter `japb1998/nyc-road-closure-detection` and open `notebooks/01_data_ingestion_and_eda.ipynb`.
+2. Choose `RUN_MODE` in the inline configuration form (`FULL` defaults to 7-day Manhattan; switch to `SAMPLE` for a fast 1-day Midtown run). `USE_GOOGLE_DRIVE` defaults to `True` so stage Parquet checkpoints (`artifacts/`) persist across Colab VM resets.
+3. Run Notebooks `01` through `04` in order (and `05` for multi-day scaling experiments).
 
 ## Validation
 
 ```bash
 python3 tests/validate_notebooks.py
+python3 scripts/run_inference_demo.py --demo
 ```
